@@ -1,0 +1,1287 @@
+#!/usr/bin/env python3
+"""Racoon Text - vim-like RoLang editor with Tokyo Night neon colors."""
+import curses, os, sys, re, copy, math, pty, select, signal, fcntl, struct, termios, time
+
+TN = {
+    'bg': 233, 'bg2': 235, 'fg': 195, 'comment': 60, 'keyword': 177,
+    'type': 87, 'string': 120, 'number': 215, 'func': 81, 'builtin': 213,
+    'line': 67, 'status_bg': 17, 'status_fg': 51, 'mode_n': 51,
+    'mode_i': 118, 'mode_c': 214, 'sel': 238, 'error': 197, 'ok': 118,
+    'neon': 201, 'neon2': 51, 'neon3': 135, 'dim': 244, 'border': 63,
+    'const': 209, 'module': 123, 'op': 213,
+}
+
+ROLANG_KEYWORDS = {
+    'rolang','import','let','mut','build','stack','return','if','else','for','in','while',
+    'break','continue','defer','consultate','enum','class','match','use','pub','mod',
+    'fn','async','await','select','loop','where','type','const','static','impl','trait',
+}
+ROLANG_TYPES = {'i64','i32','i16','i8','u64','u32','u16','u8','f64','f32','bool','string','str','usize','isize','char'}
+ROLANG_BUILTINS = {'prt_','print','println','dbg','format','panic'}
+ROLANG_CONSTS = {'true','false','self','Self','None','Some','Ok','Err'}
+
+def init_colors():
+    curses.start_color()
+    try: curses.use_default_colors()
+    except: pass
+    pairs = [
+        (1, TN['fg'], TN['bg']),
+        (2, TN['comment'], TN['bg']),
+        (3, TN['keyword'], TN['bg']),
+        (4, TN['type'], TN['bg']),
+        (5, TN['string'], TN['bg']),
+        (6, TN['number'], TN['bg']),
+        (7, TN['func'], TN['bg']),
+        (8, TN['builtin'], TN['bg']),
+        (9, TN['line'], TN['bg']),
+        (10, TN['status_fg'], TN['status_bg']),
+        (11, 16, TN['mode_n']),
+        (12, TN['ok'], TN['bg']),
+        (13, TN['error'], TN['bg']),
+        (14, TN['fg'], TN['sel']),
+        (15, TN['neon'], TN['bg']),
+        (16, TN['neon2'], TN['bg']),
+        (17, TN['op'], TN['bg']),
+        (18, TN['dim'], TN['bg']),
+        (19, 16, TN['mode_i']),
+        (20, 16, TN['mode_c']),
+        (21, TN['border'], TN['bg']),
+        (22, TN['fg'], 236),
+        (23, TN['const'], TN['bg']),
+        (24, TN['module'], TN['bg']),
+        (25, TN['neon'], TN['bg']),
+    ]
+    for i, fg, bg in pairs:
+        try: curses.init_pair(i, fg, bg)
+        except: curses.init_pair(i, curses.COLOR_WHITE, curses.COLOR_BLACK)
+
+def is_ident(ch):
+    return ch.isalnum() or ch == '_'
+
+def highlight_rolang(line):
+    spans = []
+    i = 0
+    n = len(line)
+    # detect "file main" style header
+    stripped = line.lstrip()
+    while i < n:
+        # comment
+        if line[i:i+2] == '//':
+            spans.append((line[i:], 2)); return spans
+        # strings
+        if line[i] == '"':
+            j = i+1
+            while j < n:
+                if line[j] == '\\' and j+1 < n: j += 2; continue
+                if line[j] == '"': j += 1; break
+                j += 1
+            spans.append((line[i:j], 5)); i = j; continue
+        if line[i] == "'":
+            j = i+1
+            while j < n and line[j] != "'":
+                if line[j] == '\\' and j+1 < n: j += 2; continue
+                j += 1
+            if j < n: j += 1
+            spans.append((line[i:j], 5)); i = j; continue
+        # numbers
+        if line[i].isdigit() or (line[i]=='.' and i+1<n and line[i+1].isdigit()):
+            j = i
+            if line[i:i+2].lower() == '0x':
+                j += 2
+                while j < n and (line[j] in '0123456789abcdefABCDEF_'): j+=1
+            else:
+                while j < n and (line[j].isdigit() or line[j] in '._'): j+=1
+            spans.append((line[i:j], 6)); i=j; continue
+        # identifiers / keywords
+        if line[i].isalpha() or line[i] == '_':
+            j = i
+            while j < n and is_ident(line[j]): j+=1
+            word = line[i:j]
+            k = j
+            while k < n and line[k] == ' ': k+=1
+            # member access: text.Sprintf
+            prev_nonspace = line[:i].rstrip()
+            is_member = prev_nonspace.endswith('.')
+            if word in ROLANG_KEYWORDS:
+                spans.append((word, 3))
+            elif word in ROLANG_CONSTS:
+                spans.append((word, 23))
+            elif word in ROLANG_TYPES:
+                spans.append((word, 4))
+            elif word in ROLANG_BUILTINS:
+                spans.append((word, 8))
+            elif is_member and k < n and line[k] == '(':
+                spans.append((word, 7))
+            elif is_member:
+                spans.append((word, 24))
+            elif k < n and line[k] == '(':
+                # function def name after callable? handled by keyword coloring before
+                # detect callable name by looking back
+                before = line[:i].rstrip()
+                if before.endswith('callable'):
+                    spans.append((word, 7))
+                else:
+                    spans.append((word, 7))
+            elif k < n and line[k] == '{' and word[:1].isupper():
+                spans.append((word, 4))
+            elif word[:1].isupper() and len(word) > 1:
+                # likely type/struct name
+                spans.append((word, 4))
+            else:
+                spans.append((word, 1))
+            i=j; continue
+        # brackets
+        if line[i] in '{}()[]':
+            spans.append((line[i], 16)); i+=1; continue
+        # multi-char operators
+        if line[i:i+2] == '::':
+            spans.append(('::', 17)); i+=2; continue
+        if line[i:i+2] == '->':
+            spans.append(('->', 17)); i+=2; continue
+        if line[i:i+2] == '=>':
+            spans.append(('=>', 17)); i+=2; continue
+        if line[i:i+2] == '==':
+            spans.append(('==', 17)); i+=2; continue
+        if line[i:i+2] == '!=':
+            spans.append(('!=', 17)); i+=2; continue
+        if line[i:i+2] == '<=':
+            spans.append(('<=', 17)); i+=2; continue
+        if line[i:i+2] == '>=':
+            spans.append(('>=', 17)); i+=2; continue
+        # operators/punctuation
+        if line[i] in '=+-*/%<>!&|:;,.':
+            spans.append((line[i], 17)); i+=1; continue
+        spans.append((line[i], 1)); i+=1
+    return spans
+
+LOGO = [
+    " ██████   █████   ██████  ██████   ██████  ███    ██ ",
+    " ██   ██ ██   ██ ██      ██    ██ ██    ██ ████   ██ ",
+    " ██████  ███████ ██      ██    ██ ██    ██ ██ ██  ██ ",
+    " ██   ██ ██   ██ ██      ██    ██ ██    ██ ██  ██ ██ ",
+    " ██   ██ ██   ██  ██████  ██████   ██████  ██   ████ ",
+    "              ╔╦╗╔═╗═╗ ╦╔╦╗  // CYBER EDITION        ",
+]
+
+def load_logo_img():
+    path = os.path.expanduser('~/.local/share/racoon-text-logo.py')
+    if not os.path.exists(path):
+        return None
+    try:
+        ns = {}
+        with open(path) as f: code = f.read()
+        exec(compile(code, path, 'exec'), ns)
+        return ns.get('LOGO_IMG')
+    except Exception:
+        return None
+
+LOGO_IMG = load_logo_img()
+_LOGO_IMG_PAIRS = {}
+
+def draw_logo_img(stdscr, top, left, hmax, wmax):
+    if not LOGO_IMG: return 0
+    # allocate color pairs lazily
+    pair_base = 40
+    next_pair = pair_base
+    def get_pair(fg, bg):
+        nonlocal next_pair
+        key = (fg,bg)
+        if key in _LOGO_IMG_PAIRS: return _LOGO_IMG_PAIRS[key]
+        pid = next_pair
+        if pid >= min(curses.COLOR_PAIRS-1, 255):
+            return 1
+        try:
+            curses.init_pair(pid, fg, bg)
+            _LOGO_IMG_PAIRS[key] = pid
+            next_pair += 1
+            return pid
+        except Exception:
+            return 1
+    rows_drawn = 0
+    for ry, row in enumerate(LOGO_IMG):
+        y = top + ry
+        if y >= hmax-1: break
+        for rx, (fg,bg) in enumerate(row):
+            x = left + rx
+            if x >= wmax-1: break
+            try:
+                pid = get_pair(fg,bg)
+                stdscr.addstr(y, x, '▀', curses.color_pair(pid))
+            except Exception:
+                pass
+        rows_drawn += 1
+    return rows_drawn
+
+class Editor:
+    def __init__(self, path=None):
+        self.path = path
+        self.lines = [""]
+        self.cx = 0
+        self.cy = 0
+        self.rowoff = 0
+        self.coloff = 0
+        self.mode = 'NORMAL'
+        self.cmd = ''
+        self.status = 'Racoon Text — RoLang editor | :w :q :wq :e file | i insert | / search | Ctrl+F new file | Ctrl+T terminal'
+        self.dirty = False
+        self.clipboard = ''
+        self.search = ''
+        self.undo = []
+        self.redo = []
+        # terminal
+        self.term_open = False
+        self.term_fd = None
+        self.term_pid = None
+        self.term_buf = []
+        self.term_input = ''
+        self.term_cur = ''
+        self.term_focus = False
+        self._ctrl_t_pending = False
+        self.term_max_lines = 500
+        # file tree
+        self.tree_open = False
+        self.tree_focus = False
+        self.tree_width = 30
+        self.tree_root = os.getcwd()
+        self.tree_entries = []
+        self.tree_sel = 0
+        self.tree_scroll = 0
+        self.tree_expanded = set()
+        if path and os.path.exists(path):
+            with open(path) as f:
+                data = f.read().replace('\r\n','\n').replace('\r','\n')
+            self.lines = data.split('\n') or ['']
+            self.status = f'Opened {path}'
+        elif path:
+            self.status = f'New file: {path}'
+
+    def push_undo(self):
+        self.undo.append((copy.deepcopy(self.lines), self.cx, self.cy))
+        if len(self.undo) > 300: self.undo.pop(0)
+        self.redo.clear()
+
+    def load_file(self, path):
+        path = os.path.expanduser(path)
+        self.path = path
+        self.cx = 0; self.cy = 0; self.rowoff = 0; self.coloff = 0
+        self.mode = 'NORMAL'
+        self.cmd = ''
+        self.undo = []
+        self.redo = []
+        self.dirty = False
+        if os.path.exists(path):
+            with open(path) as f:
+                data = f.read().replace('\r\n','\n').replace('\r','\n')
+            self.lines = data.split('\n') or ['']
+            self.status = f'Opened {path}'
+        else:
+            self.lines = ['']
+            self.status = f'New file: {path}'
+
+    def save(self, path=None):
+        if path: self.path = path
+        if not self.path:
+            self.status = 'No file name (use :w filename)'; return False
+        d = os.path.dirname(self.path)
+        if d: os.makedirs(d, exist_ok=True)
+        with open(self.path, 'w') as f: f.write('\n'.join(self.lines))
+        self.dirty = False
+        self.status = f'Written {self.path} ({len(self.lines)} lines)'
+        return True
+
+    def clamp(self):
+        self.cy = max(0, min(self.cy, len(self.lines)-1))
+        maxcx = len(self.lines[self.cy]) if self.mode == 'INSERT' else max(0, len(self.lines[self.cy])-1)
+        if self.mode == 'NORMAL' and len(self.lines[self.cy]) == 0: maxcx = 0
+        self.cx = max(0, min(self.cx, maxcx))
+
+    def scroll(self, h, w, gutter):
+        if self.cy < self.rowoff: self.rowoff = self.cy
+        if self.cy >= self.rowoff + h: self.rowoff = self.cy - h + 1
+        if self.cx < self.coloff: self.coloff = self.cx
+        tw = max(1, w - gutter - 1)
+        if self.cx >= self.coloff + tw: self.coloff = self.cx - tw + 1
+
+    def insert_char(self, ch):
+        line = self.lines[self.cy]
+        # Go-style auto braces/brackets
+        pairs = {'{': '}', '(': ')', '[': ']', '"': '"'}
+        if ch in pairs:
+            close = pairs[ch]
+            # for quotes, don't double if next is same quote
+            if ch == '"' and self.cx < len(line) and line[self.cx] == '"':
+                self.cx += 1; return
+            self.lines[self.cy] = line[:self.cx] + ch + close + line[self.cx:]
+            self.cx += 1; self.dirty = True; return
+        # skip over closing char if typing it and it's already there
+        if ch in '}])' and self.cx < len(line) and line[self.cx] == ch:
+            self.cx += 1; return
+        self.lines[self.cy] = line[:self.cx] + ch + line[self.cx:]
+        self.cx += 1; self.dirty = True
+
+    def newline(self):
+        line = self.lines[self.cy]
+        indent = len(line) - len(line.lstrip(' '))
+        left, right = line[:self.cx], line[self.cx:]
+        opens_block = left.rstrip().endswith('{')
+        opens_paren = left.rstrip().endswith('(')
+        opens_brack = left.rstrip().endswith('[')
+        closes_block = right.lstrip().startswith('}')
+        closes_paren = right.lstrip().startswith(')')
+        closes_brack = right.lstrip().startswith(']')
+        if opens_block or opens_paren or opens_brack:
+            inner = ' ' * (indent + 4)
+            if opens_block:
+                closes_after = closes_block
+            elif opens_paren:
+                closes_after = closes_paren
+            else:
+                closes_after = closes_brack
+            if closes_after:
+                # Go-style: (|) or {|} -> expands with indented middle line
+                self.lines[self.cy] = left
+                self.lines.insert(self.cy+1, inner)
+                self.lines.insert(self.cy+2, ' ' * indent + right.lstrip())
+                self.cy += 1
+                self.cx = len(inner)
+            else:
+                self.lines[self.cy] = left
+                self.lines.insert(self.cy+1, inner + right.lstrip())
+                self.cy += 1
+                self.cx = len(inner)
+        else:
+            # keep indent, extra indent if previous line ends with {
+            extra = ''
+            if left.rstrip().endswith('{') or left.rstrip().endswith('('):
+                extra = '    '
+            self.lines[self.cy] = left
+            self.lines.insert(self.cy+1, ' ' * indent + extra + right.lstrip())
+            self.cy += 1
+            self.cx = len(' ' * indent + extra)
+        self.dirty = True
+
+    def backspace(self):
+        if self.cx > 0:
+            line = self.lines[self.cy]
+            # unindent by 4 spaces
+            if self.cx >= 4 and line[self.cx-4:self.cx] == '    ' and line[:self.cx].strip() == '':
+                self.lines[self.cy] = line[:self.cx-4] + line[self.cx:]; self.cx -= 4
+            else:
+                self.lines[self.cy] = line[:self.cx-1] + line[self.cx:]; self.cx -= 1
+            self.dirty = True
+        elif self.cy > 0:
+            prev = self.lines[self.cy-1]; cur = self.lines[self.cy]
+            self.cx = len(prev); self.lines[self.cy-1] = prev + cur
+            del self.lines[self.cy]; self.cy -= 1; self.dirty = True
+
+    def delete_char(self):
+        line = self.lines[self.cy]
+        if self.cx < len(line):
+            self.lines[self.cy] = line[:self.cx] + line[self.cx+1:]; self.dirty = True
+        elif self.cy < len(self.lines)-1:
+            self.lines[self.cy] = line + self.lines[self.cy+1]; del self.lines[self.cy+1]; self.dirty = True
+
+    def open_line_below(self):
+        indent = len(self.lines[self.cy]) - len(self.lines[self.cy].lstrip(' '))
+        extra = '    ' if self.lines[self.cy].rstrip().endswith('{') else ''
+        self.cy += 1; self.lines.insert(self.cy, ' ' * indent + extra)
+        self.cx = len(self.lines[self.cy]); self.mode='INSERT'; self.dirty=True
+
+    def open_line_above(self):
+        indent = len(self.lines[self.cy]) - len(self.lines[self.cy].lstrip(' '))
+        self.lines.insert(self.cy, ' ' * indent)
+        self.cx = len(self.lines[self.cy]); self.mode='INSERT'; self.dirty=True
+
+    def delete_line(self):
+        self.clipboard = self.lines[self.cy]; self.push_undo()
+        if len(self.lines) == 1: self.lines=['']; self.cx=0
+        else:
+            del self.lines[self.cy]
+            if self.cy >= len(self.lines): self.cy = len(self.lines)-1
+            self.clamp()
+        self.dirty=True; self.status='Line deleted'
+
+    def yank_line(self): self.clipboard = self.lines[self.cy]; self.status='Yanked line'
+
+    def paste_below(self):
+        if not self.clipboard: return
+        self.push_undo(); self.lines.insert(self.cy+1, self.clipboard); self.cy += 1; self.cx=0; self.dirty=True
+
+    def find_next(self):
+        if not self.search: return
+        for off in range(1, len(self.lines)+1):
+            i = (self.cy + off) % len(self.lines)
+            col = self.lines[i].find(self.search)
+            if col != -1:
+                self.cy, self.cx = i, col; self.status = f'/{self.search}'; return
+        self.status = f'Not found: {self.search}'
+
+    def do_command(self, cmd):
+        cmd = cmd.strip()
+        if cmd in ('q','quit'):
+            if self.dirty: self.status='Unsaved changes (use :q! to force)'; return True
+            return False
+        if cmd in ('q!','quit!'): return False
+        if cmd in ('w','write'): self.save(); return True
+        if cmd.startswith('w '): self.save(cmd[2:].strip()); return True
+        if cmd in ('wq','x'):
+            if self.save(): return False
+            return True
+        if cmd.startswith('e '):
+            path = cmd[2:].strip(); self.load_file(path)
+            if self.tree_open: self.refresh_tree()
+            return True
+        if cmd.startswith('/'):
+            self.search = cmd[1:]; self.find_next(); return True
+        if cmd.isdigit():
+            self.cy = max(0, min(int(cmd)-1, len(self.lines)-1)); self.cx=0; return True
+        if cmd == 'help':
+            self.status = 'i insert | :w save | :q quit | :wq save+quit | /search | dd yy p u Ctrl-r | gg G'; return True
+        self.status = f'Unknown command: {cmd}'; return True
+
+    def open_terminal(self):
+        if self.term_open: return
+        try:
+            pid, fd = pty.fork()
+        except Exception as e:
+            self.status = f'Terminal error: {e}'; return
+        if pid == 0:
+            env = os.environ.copy()
+            env.setdefault('TERM', 'dumb')
+            env.setdefault('PS1', 'raccon$ ')
+            shell = env.get('SHELL', '/bin/bash')
+            try:
+                os.execvpe(shell, [shell, '--noprofile', '--norc'], env)
+            except Exception:
+                os.execvpe(shell, [shell], env)
+        self.term_pid = pid
+        self.term_fd = fd
+        fl = fcntl.fcntl(fd, fcntl.F_GETFL)
+        fcntl.fcntl(fd, fcntl.F_SETFL, fl | os.O_NONBLOCK)
+        # set a reasonable pty size
+        try:
+            fcntl.ioctl(fd, termios.TIOCSWINSZ, struct.pack('HHHH', 24, 80, 0, 0))
+        except Exception:
+            pass
+        self.term_open = True
+        self.term_focus = True
+        self.term_buf = ['RACOON TEXT // TERMINAL  (Ctrl+T+c close, Esc unfocus)']
+        self.term_cur = ''  # current line being built
+        self.status = 'Terminal opened (Ctrl+T+c to close, Esc to unfocus)'
+
+    def close_terminal(self):
+        if not self.term_open and self.term_fd is None and self.term_pid is None:
+            self.term_open = False
+            self.term_focus = False
+            self._ctrl_t_pending = False
+            self.status = 'Terminal closed'
+            return
+        fd = self.term_fd
+        pid = self.term_pid
+        self.term_open = False
+        self.term_focus = False
+        self.term_fd = None
+        self.term_pid = None
+        self.term_cur = ''
+        self._ctrl_t_pending = False
+        try:
+            if fd is not None:
+                os.close(fd)
+        except Exception:
+            pass
+        try:
+            if pid is not None:
+                os.kill(pid, signal.SIGHUP)
+                try:
+                    os.waitpid(pid, os.WNOHANG)
+                except Exception:
+                    pass
+        except Exception:
+            pass
+        self.status = 'Terminal closed (editor still open)'
+
+    def read_terminal(self):
+        if not self.term_open or self.term_fd is None: return
+        try:
+            while True:
+                r, _, _ = select.select([self.term_fd], [], [], 0)
+                if not r: break
+                data = os.read(self.term_fd, 4096)
+                if not data:
+                    # shell exited
+                    self.close_terminal()
+                    self.status = 'Terminal exited'
+                    return
+                text = data.decode('utf-8', errors='ignore')
+                # strip ANSI escapes
+                text = re.sub(r'\x1b\[[0-9;?]*[A-Za-z]', '', text)
+                text = re.sub(r'\x1b\][^\x07]*(?:\x07|\x1b\\)', '', text)
+                text = re.sub(r'\x1b\([A-B]', '', text)
+                text = text.replace('\r\n', '\n')
+                for ch in text:
+                    if ch == '\n':
+                        self.term_buf.append(self.term_cur)
+                        self.term_cur = ''
+                    elif ch == '\r':
+                        # carriage return: keep line content but reset cursor position conceptually
+                        # for simple display, ignore (CRLF already handled)
+                        pass
+                    elif ch == '\b' or ch == '\x7f':
+                        self.term_cur = self.term_cur[:-1]
+                    elif ch == '\t':
+                        self.term_cur += '    '
+                    elif ord(ch) >= 32:
+                        self.term_cur += ch
+                if len(self.term_buf) > self.term_max_lines:
+                    self.term_buf = self.term_buf[-self.term_max_lines:]
+        except (OSError, IOError):
+            pass
+        except Exception:
+            pass
+
+    def send_terminal(self, s):
+        if not self.term_open or self.term_fd is None: return
+        try:
+            os.write(self.term_fd, s.encode('utf-8'))
+        except Exception:
+            pass
+
+    def refresh_tree(self):
+        entries = []
+        def walk(path, depth):
+            try:
+                names = sorted(os.listdir(path), key=lambda n: (not os.path.isdir(os.path.join(path,n)), n.lower()))
+            except Exception:
+                return
+            for name in names:
+                if name.startswith('.git') or name == '__pycache__':
+                    continue
+                full = os.path.join(path, name)
+                isdir = os.path.isdir(full)
+                expanded = full in self.tree_expanded
+                entries.append({'name':name,'path':full,'depth':depth,'isdir':isdir,'expanded':expanded})
+                if isdir and expanded:
+                    walk(full, depth+1)
+        walk(self.tree_root, 0)
+        self.tree_entries = entries
+        if self.tree_sel >= len(self.tree_entries):
+            self.tree_sel = max(0, len(self.tree_entries)-1)
+
+    def toggle_tree(self):
+        self.tree_open = not self.tree_open
+        if self.tree_open:
+            self.tree_focus = True
+            self.refresh_tree()
+            self.status = 'Tree: j/k move  Enter open/toggle  h/l collapse/expand  +/- width  Ctrl+L close'
+        else:
+            self.tree_focus = False
+            self.status = 'Tree closed'
+
+    def draw_tree(self, stdscr, h, w):
+        if not self.tree_open: return 0
+        tw = max(20, min(self.tree_width, max(20, w//2)))
+        self.tree_width = tw
+        # border/title
+        title = " FILES "
+        try:
+            stdscr.addstr(0, 0, ("┌─" + title + "─"*(max(0,tw-len(title)-3)) + "┐")[:tw], curses.color_pair(16) | curses.A_BOLD)
+        except: pass
+        visible = max(1, h - 2)
+        if self.tree_sel < self.tree_scroll: self.tree_scroll = self.tree_sel
+        if self.tree_sel >= self.tree_scroll + visible: self.tree_scroll = self.tree_sel - visible + 1
+        for i in range(visible):
+            y = 1 + i
+            if y >= h-1: break
+            idx = self.tree_scroll + i
+            try:
+                stdscr.addstr(y, 0, "│" + " "*(max(0,tw-2)) + "│"[:max(0,tw-1)], curses.color_pair(21))
+            except: pass
+            if idx >= len(self.tree_entries): continue
+            e = self.tree_entries[idx]
+            indent = "  " * e['depth']
+            icon = ("▾ " if e['expanded'] else "▸ ") if e['isdir'] else "  "
+            name = e['name'] + ("/" if e['isdir'] else "")
+            line = indent + icon + name
+            line = line[:max(0, tw-4)]
+            attr = curses.color_pair(1)
+            if e['isdir']:
+                attr = curses.color_pair(16) | curses.A_BOLD
+            if idx == self.tree_sel and self.tree_focus:
+                attr = curses.color_pair(16) | curses.A_REVERSE | curses.A_BOLD
+            elif idx == self.tree_sel:
+                attr = curses.color_pair(22) | curses.A_BOLD
+            try:
+                stdscr.addstr(y, 2, line.ljust(max(0,tw-4))[:max(0,tw-4)], attr)
+            except: pass
+        # bottom border
+        by = h-1
+        try:
+            bot = ("└" + "─"*(max(0,tw-2)) + "┘")[:max(0, min(tw, w-1))]
+            if by < h and bot:
+                stdscr.addstr(by, 0, bot, curses.color_pair(16) | curses.A_BOLD)
+        except: pass
+        return tw
+
+    def tree_handle_key(self, ks):
+        if not self.tree_entries:
+            self.refresh_tree()
+        if ks in ('KEY_UP','k'):
+            self.tree_sel = max(0, self.tree_sel-1)
+        elif ks in ('KEY_DOWN','j'):
+            self.tree_sel = min(len(self.tree_entries)-1, self.tree_sel+1)
+        elif ks in ('\n','\r','KEY_ENTER','l'):
+            if not self.tree_entries: return
+            e = self.tree_entries[self.tree_sel]
+            if e['isdir']:
+                if e['path'] in self.tree_expanded:
+                    # on Enter toggle; on l expand
+                    if ks == 'l':
+                        pass
+                    else:
+                        self.tree_expanded.remove(e['path'])
+                else:
+                    self.tree_expanded.add(e['path'])
+                self.refresh_tree()
+            else:
+                try:
+                    self.load_file(e['path'])
+                    self.tree_focus = False
+                    self.refresh_tree()
+                    self.status = f'Opened {e["path"]}'
+                except Exception as ex:
+                    self.status = f'Open error: {ex}'
+        elif ks in ('h','KEY_LEFT'):
+            if not self.tree_entries: return
+            e = self.tree_entries[self.tree_sel]
+            if e['isdir'] and e['path'] in self.tree_expanded:
+                self.tree_expanded.remove(e['path']); self.refresh_tree()
+            else:
+                # go to parent
+                parent = os.path.dirname(e['path'])
+                for i, it in enumerate(self.tree_entries):
+                    if it['path'] == parent:
+                        self.tree_sel = i; break
+        elif ks in ('+','='):
+            self.tree_width = min(80, self.tree_width + 2)
+        elif ks in ('-','_','<'):
+            self.tree_width = max(16, self.tree_width - 2)
+        elif ks in ('>','.'):
+            self.tree_width = min(80, self.tree_width + 2)
+        elif ks == '\x1b':
+            self.tree_focus = False
+            self.status = 'Tree unfocused (Ctrl+L toggle)'
+
+    def draw_terminal_at(self, stdscr, top, th, w, left=0):
+        if not self.term_open or th < 2: return
+        width = max(10, w - left)
+        # border
+        label = " TERMINAL // shell "
+        hint = " Ctrl+T+c close  Esc unfocus " if self.term_focus else " Ctrl+T focus "
+        border = "┌─" + label + "─" + hint + ("─" * max(0, width - len(label) - len(hint) - 5))
+        try:
+            attr = curses.color_pair(16) | curses.A_BOLD if self.term_focus else curses.color_pair(21)
+            stdscr.addstr(top, left, border[:width-1], attr)
+        except: pass
+        # content
+        visible = th - 1
+        all_lines = list(self.term_buf) + [self.term_cur]
+        lines = all_lines[-visible:] if len(all_lines) > visible else all_lines
+        # pad to fill
+        while len(lines) < visible:
+            lines.insert(0, '')
+        for i in range(visible):
+            y = top + 1 + i
+            if y >= top + th: break
+            s = lines[i] if i < len(lines) else ''
+            maxw = (width - 2) if y == (top + th - 1) else (width - 1)
+            maxw = max(0, min(maxw, w-left-1))
+            try:
+                stdscr.addstr(y, left, ' ' * maxw, curses.color_pair(1))
+                stdscr.addstr(y, left, ("│ " + s)[:maxw], curses.color_pair(18) if not self.term_focus else curses.color_pair(1))
+            except: pass
+        # cursor position for terminal (on last visible line = current input)
+        if self.term_focus:
+            cursor_row = top + 1 + visible - 1
+            cursor_col = left + 2 + len(lines[-1]) if lines else left + 2
+            if 0 <= cursor_row < top + th and left <= cursor_col < w-2:
+                try: stdscr.move(cursor_row, min(cursor_col, w-2))
+                except: pass
+
+    def draw(self, stdscr):
+        self.read_terminal()
+        h, w = stdscr.getmaxyx()
+        term_h = 0
+        if self.term_open:
+            term_h = max(7, min(h//3, 12))
+        main_h = h - 2 - term_h
+        if main_h < 3:
+            main_h = max(1, h - 2)
+            term_h = 0 if main_h >= h-2 else h - 2 - main_h
+        tree_w = 0
+        if self.tree_open:
+            tree_w = max(20, min(self.tree_width, max(20, w//2)))
+            self.tree_width = tree_w
+        gutter = max(6, len(str(len(self.lines))) + 3)
+        ew = max(10, w - tree_w)  # editor width
+        self.scroll(main_h, ew, gutter)
+        stdscr.erase()
+        try: stdscr.bkgd(' ', curses.color_pair(1))
+        except: pass
+        if self.tree_open:
+            self.draw_tree(stdscr, h, w)
+        # clear editor area
+        for row in range(h):
+            try:
+                maxw = max(0, w-tree_w-2) if row == h-1 else max(0, w-tree_w-1)
+                stdscr.addstr(row, tree_w, ' ' * maxw, curses.color_pair(1))
+            except: pass
+        for row in range(main_h):
+            bufrow = self.rowoff + row
+            if bufrow >= len(self.lines):
+                try: stdscr.addstr(row, tree_w, ' ░ '.rjust(gutter-1)[:max(0,ew-1)], curses.color_pair(18))
+                except: pass
+                continue
+            lno = str(bufrow+1).rjust(gutter-3) + ' │'
+            try: stdscr.addstr(row, tree_w, lno[:gutter], curses.color_pair(9) | curses.A_BOLD)
+            except: pass
+            line = self.lines[bufrow]
+            visible = line[self.coloff:self.coloff + max(0, ew-gutter-1)]
+            spans = highlight_rolang(line)
+            style_map = [1] * len(line)
+            ppos = 0
+            for text, style in spans:
+                for _ in text:
+                    if ppos < len(style_map): style_map[ppos] = style
+                    ppos += 1
+            col = gutter
+            for i, ch in enumerate(visible):
+                idx = self.coloff + i
+                st = style_map[idx] if idx < len(style_map) else 1
+                if col >= ew-1: break
+                try: stdscr.addstr(row, tree_w + col, ch, curses.color_pair(st) | (curses.A_BOLD if st in (3,7,15,16,23,24) else 0))
+                except: pass
+                col += 1
+        name = os.path.basename(self.path) if self.path else '[No Name]'
+        mod = ' ●' if self.dirty else ' '
+        mode_label = f" {self.mode} "
+        left = f"{mode_label}  ⟡ {name}{mod}  "
+        right = f"  ROLANG  ⌁  Ln {self.cy+1}/{len(self.lines)}  Col {self.cx+1}  "
+        status = left + '─' * max(0, w - len(left) - len(right) - 1) + right
+        mpair = 11 if self.mode=='NORMAL' else 19 if self.mode=='INSERT' else 20
+        status_row = main_h
+        try:
+            stdscr.attron(curses.color_pair(10))
+            stdscr.addstr(status_row, tree_w, ' ' * max(0, ew-1))
+            stdscr.attroff(curses.color_pair(10))
+            stdscr.attron(curses.color_pair(10))
+            stdscr.addstr(status_row, tree_w, status[:max(0,ew-1)])
+            stdscr.attroff(curses.color_pair(10))
+            stdscr.attron(curses.color_pair(mpair) | curses.A_BOLD)
+            stdscr.addstr(status_row, tree_w, mode_label[:max(0,ew-1)])
+            stdscr.attroff(curses.color_pair(mpair) | curses.A_BOLD)
+        except: pass
+        msg = (':' + self.cmd) if self.mode == 'COMMAND' else f"  {self.status}"
+        try:
+            maxw = max(0, ew-2) if (status_row+1) == h-1 else max(0, ew-1)
+            maxw = min(maxw, max(0, w-tree_w-1))
+            stdscr.addstr(status_row+1, tree_w, ' ' * maxw, curses.color_pair(1))
+            pair = 13 if self.status.lower().startswith(('unknown','no file','unsaved')) else 18
+            if self.mode == 'COMMAND': pair = 16
+            stdscr.addstr(status_row+1, tree_w, msg[:maxw], curses.color_pair(pair))
+        except: pass
+        # terminal pane
+        if self.term_open and term_h > 0:
+            term_top = main_h + 2
+            self.draw_terminal_at(stdscr, term_top, term_h, w, left=tree_w)
+        # cursor
+        if not self.term_focus and not self.tree_focus:
+            curx = tree_w + gutter + (self.cx - self.coloff)
+            cury = self.cy - self.rowoff
+            if 0 <= cury < main_h and tree_w <= curx < w-1:
+                try: stdscr.move(cury, curx)
+                except: pass
+        elif self.tree_focus:
+            # hide cursor in tree
+            try: curses.curs_set(0)
+            except: pass
+        else:
+            try: curses.curs_set(1)
+            except: pass
+        stdscr.refresh()
+
+    def handle_normal(self, k, ks):
+        if ks == 'i': self.push_undo(); self.mode='INSERT'; self.status='-- INSERT --'
+        elif ks == 'a': self.push_undo(); self.cx=min(len(self.lines[self.cy]), self.cx+1); self.mode='INSERT'; self.status='-- INSERT --'
+        elif ks == 'o': self.push_undo(); self.open_line_below(); self.status='-- INSERT --'
+        elif ks == 'O': self.push_undo(); self.open_line_above(); self.status='-- INSERT --'
+        elif ks in ('h','KEY_LEFT'): self.cx -= 1
+        elif ks in ('l','KEY_RIGHT'): self.cx += 1
+        elif ks in ('j','KEY_DOWN'): self.cy += 1
+        elif ks in ('k','KEY_UP'): self.cy -= 1
+        elif ks == '0': self.cx = 0
+        elif ks == '$': self.cx = max(0, len(self.lines[self.cy])-1)
+        elif ks == 'G': self.cy = len(self.lines)-1
+        elif ks == 'x': self.push_undo(); self.delete_char()
+        elif ks == 'p': self.paste_below()
+        elif ks == 'u':
+            if self.undo:
+                self.redo.append((copy.deepcopy(self.lines), self.cx, self.cy))
+                self.lines, self.cx, self.cy = self.undo.pop(); self.dirty=True; self.status='Undo'
+            else: self.status='Nothing to undo'
+        elif ks == 'n': self.find_next()
+        elif ks == ':': self.mode='COMMAND'; self.cmd=''
+        elif ks == '/': self.mode='COMMAND'; self.cmd='/'
+        elif ks == '\x13': self.save()
+        elif ks == '\x12':
+            if self.redo:
+                self.undo.append((copy.deepcopy(self.lines), self.cx, self.cy))
+                self.lines, self.cx, self.cy = self.redo.pop(); self.dirty=True; self.status='Redo'
+        self.clamp()
+
+    def run(self, stdscr):
+        curses.curs_set(1)
+        init_colors()
+        stdscr.keypad(True)
+        stdscr.timeout(100)
+        pending = ''
+        blink = True
+        last_blink = time.time()
+        while True:
+            now = time.time()
+            if now - last_blink >= 0.5:
+                blink = not blink
+                last_blink = now
+            try:
+                if self.tree_focus:
+                    curses.curs_set(0)
+                else:
+                    curses.curs_set(1 if blink else 0)
+            except Exception:
+                pass
+            self.draw(stdscr)
+            try:
+                k = stdscr.get_wch()
+            except curses.error:
+                continue
+            if k == -1:
+                continue
+            if isinstance(k, str):
+                ks = k; code = ord(k) if len(k)==1 else None
+            else:
+                ks = curses.keyname(k).decode('utf-8','ignore'); code = k
+
+            # Ctrl+L file tree toggle (global)
+            if ks == '\x0c':
+                if not self.tree_open:
+                    self.toggle_tree()
+                elif self.tree_focus:
+                    self.tree_open = False
+                    self.tree_focus = False
+                    self.status = 'Tree closed'
+                else:
+                    self.tree_focus = True
+                    self.refresh_tree()
+                    self.status = 'Tree focused (j/k move, Enter open, +/- width, Ctrl+L close)'
+                continue
+
+            # Ctrl+T terminal handling
+            if ks == '\x14':
+                if not self.term_open:
+                    self.open_terminal()
+                else:
+                    if self.term_focus:
+                        # terminal open+focused: Ctrl+T starts close chord (Ctrl+T+c)
+                        self._ctrl_t_pending = True
+                        self.status = 'Terminal: press c to close (Ctrl+T+c), any other key cancels'
+                    else:
+                        # terminal open but not focused: refocus it
+                        self.term_focus = True
+                        self.status = 'Terminal focused (Ctrl+T+c to close, Esc to go back to editor)'
+                continue
+            if self._ctrl_t_pending:
+                self._ctrl_t_pending = False
+                if ks in ('c','C','\x03'):
+                    self.close_terminal()
+                    continue
+                # not closing - refocus terminal and fall through
+                if self.term_open and not self.term_focus:
+                    self.term_focus = True
+                # if terminal focused, let the key fall through to terminal handler below
+
+            # If tree is focused, handle tree keys
+            if self.tree_open and self.tree_focus:
+                if ks == '\x06':
+                    self.draw(stdscr)
+                    name = modal_new_file(stdscr)
+                    if name:
+                        path = os.path.abspath(os.path.expanduser(name))
+                        if not os.path.exists(path):
+                            d = os.path.dirname(path)
+                            if d: os.makedirs(d, exist_ok=True)
+                            with open(path,'w') as f: f.write('file main\\n\\nLink (\\n    \"gorilla/text\"\\n)\\n\\ncallable main() {\\n    print(\"hello\")\\n}\\n')
+                        self.load_file(path)
+                        self.tree_open = True
+                        self.refresh_tree()
+                        self.status = f'Created/opened: {path}'
+                    else:
+                        self.status = 'New file cancelled'
+                    continue
+                self.tree_handle_key(ks)
+                continue
+
+            # If terminal is focused, send keys to PTY
+            if self.term_open and self.term_focus:
+                if ks == '\x1b':
+                    # Esc returns focus to editor
+                    self.term_focus = False
+                    self.status = '-- NORMAL -- (terminal still open, Ctrl+T to refocus)'
+                    continue
+                elif ks in ('\n','\r','KEY_ENTER'):
+                    self.send_terminal('\n')
+                elif ks in ('KEY_BACKSPACE','\x7f','\b') or code == 127:
+                    self.send_terminal('\x7f')
+                elif ks == 'KEY_UP': self.send_terminal('\x1b[A')
+                elif ks == 'KEY_DOWN': self.send_terminal('\x1b[B')
+                elif ks == 'KEY_RIGHT': self.send_terminal('\x1b[C')
+                elif ks == 'KEY_LEFT': self.send_terminal('\x1b[D')
+                elif ks == '\t': self.send_terminal('\t')
+                elif ks == '\x03':  # Ctrl+C -> send to shell
+                    self.send_terminal('\x03')
+                elif ks == '\x04':  # Ctrl+D
+                    self.send_terminal('\x04')
+                elif ks == '\x0c':  # Ctrl+L
+                    self.send_terminal('\x0c')
+                elif isinstance(k,str) and len(k)==1:
+                    self.send_terminal(k)
+                continue
+
+            if self.mode == 'INSERT':
+                if ks == '\x1b': self.mode='NORMAL'; self.cx=max(0,self.cx-1); self.status='-- NORMAL --'
+                elif ks == '\x06':
+                    self.draw(stdscr)
+                    name = modal_new_file(stdscr)
+                    if name:
+                        path = os.path.abspath(os.path.expanduser(name))
+                        if not os.path.exists(path):
+                            d = os.path.dirname(path)
+                            if d: os.makedirs(d, exist_ok=True)
+                            with open(path,'w') as f: f.write('rolang::import::<quickprt>\n\nLink (\n    "gorilla/text"\n)\n\ncallable main() {\n    print("hello")\n}\n')
+                        self.load_file(path)
+                        if self.tree_open: self.refresh_tree()
+                        self.status = f'Created/opened: {path}'
+                    else:
+                        self.status = 'New file cancelled'
+                    continue
+                elif ks in ('KEY_BACKSPACE','\x7f','\b') or code == 127: self.backspace()
+                elif ks == 'KEY_DC': self.delete_char()
+                elif ks in ('\n','\r','KEY_ENTER'): self.newline()
+                elif ks == '\t':
+                    for _ in range(4): self.insert_char(' ')
+                elif ks == 'KEY_BTAB':
+                    # shift-tab unindent
+                    line = self.lines[self.cy]
+                    if line.startswith('    '): self.lines[self.cy]=line[4:]; self.cx=max(0,self.cx-4); self.dirty=True
+                elif ks == 'KEY_LEFT': self.cx -= 1; self.clamp()
+                elif ks == 'KEY_RIGHT': self.cx += 1; self.clamp()
+                elif ks == 'KEY_UP': self.cy -= 1; self.clamp()
+                elif ks == 'KEY_DOWN': self.cy += 1; self.clamp()
+                elif ks == '\x13': self.save()
+                elif isinstance(k,str) and k.isprintable() and len(k)==1: self.insert_char(k)
+                continue
+            if self.mode == 'COMMAND':
+                if ks == '\x1b': self.mode='NORMAL'; self.cmd=''; self.status='-- NORMAL --'
+                elif ks in ('\n','\r','KEY_ENTER'):
+                    cmd=self.cmd; self.mode='NORMAL'
+                    if not self.do_command(cmd): return
+                elif ks in ('KEY_BACKSPACE','\x7f','\b') or code == 127: self.cmd=self.cmd[:-1]
+                elif isinstance(k,str) and k.isprintable() and len(k)==1: self.cmd += k
+                continue
+            # NORMAL
+            if pending == 'd':
+                pending=''; 
+                if ks == 'd': self.delete_line(); continue
+            if pending == 'y':
+                pending='';
+                if ks == 'y': self.yank_line(); continue
+            if pending == 'g':
+                pending='';
+                if ks == 'g': self.cy=0; self.cx=0; self.clamp(); continue
+            if ks == 'd': pending='d'; continue
+            if ks == 'y': pending='y'; continue
+            if ks == 'g': pending='g'; continue
+            if ks == '\x13': self.save(); continue
+            if ks == '\x06':
+                self.draw(stdscr)
+                name = modal_new_file(stdscr)
+                if name:
+                    path = os.path.abspath(os.path.expanduser(name))
+                    if not os.path.exists(path):
+                        d = os.path.dirname(path)
+                        if d: os.makedirs(d, exist_ok=True)
+                        with open(path,'w') as f: f.write('rolang::import::<quickprt>\n\nLink (\n    "gorilla/text"\n)\n\ncallable main() {\n    print("hello")\n}\n')
+                    self.load_file(path)
+                    if self.tree_open: self.refresh_tree()
+                    self.status = f'Created/opened: {path}'
+                else:
+                    self.status = 'New file cancelled'
+                continue
+            self.handle_normal(k, ks)
+
+
+def draw_centered(stdscr, y, text, attr, w):
+    x = max(0, (w - len(text)) // 2)
+    try: stdscr.addstr(y, x, text[:max(0,w-x-1)], attr)
+    except: pass
+
+def prompt_input(stdscr, y, x, prompt, w, initial=''):
+    curses.curs_set(1)
+    buf = list(initial)
+    pos = len(buf)
+    while True:
+        try:
+            stdscr.addstr(y, x, ' ' * max(0, w-x-1), curses.color_pair(1))
+            stdscr.addstr(y, x, (prompt + ''.join(buf))[:max(0,w-x-1)], curses.color_pair(16) | curses.A_BOLD)
+            stdscr.move(y, min(w-2, x + len(prompt) + pos))
+            stdscr.refresh()
+        except: pass
+        try:
+            k = stdscr.get_wch()
+        except Exception:
+            continue
+        if k == -1:
+            continue
+        if isinstance(k, str) and k in ('\n','\r'): return ''.join(buf).strip()
+        if isinstance(k, str) and k == '\x1b': return None
+        if isinstance(k, str) and (k in ('\x7f','\b') or ord(k)==127):
+            if pos>0: buf.pop(pos-1); pos-=1
+            continue
+        if isinstance(k, str) and k.isprintable() and len(k)==1:
+            buf.insert(pos, k); pos+=1
+
+def modal_new_file(stdscr):
+    h, w = stdscr.getmaxyx()
+    bw = min(60, max(40, w-10))
+    bh = 7
+    bx = max(0, (w-bw)//2)
+    by = max(1, (h-bh)//2)
+    buf = list("untitled.ro")
+    pos = len(buf)
+    sel = 0 # 0=OK 1=CANCEL
+    focus = 'input' # input/buttons
+    while True:
+        # draw box
+        for r in range(bh):
+            y = by + r
+            if y >= h-1: break
+            line = "║" + " "*(bw-2) + "║"
+            if r == 0: line = "╔" + "═"*(bw-2) + "╗"
+            elif r == bh-1: line = "╚" + "═"*(bw-2) + "╝"
+            try:
+                stdscr.addstr(y, bx, line[:max(0,w-bx-1)], curses.color_pair(16) | curses.A_BOLD)
+            except: pass
+        title = " ⟡ NEW ROLANG FILE "
+        try: stdscr.addstr(by, bx+2, title[:bw-4], curses.color_pair(15) | curses.A_BOLD)
+        except: pass
+        try: stdscr.addstr(by+2, bx+3, "File name:"[:bw-6], curses.color_pair(18))
+        except: pass
+        field = ''.join(buf)
+        field_disp = field[:bw-8].ljust(bw-8)
+        try:
+            attr = curses.color_pair(22) | (curses.A_BOLD if focus=='input' else 0)
+            stdscr.addstr(by+3, bx+3, field_disp, attr)
+        except: pass
+        # buttons
+        ok_attr = (curses.color_pair(16) | curses.A_REVERSE | curses.A_BOLD) if (focus=='buttons' and sel==0) else curses.color_pair(16)
+        ca_attr = (curses.color_pair(13) | curses.A_REVERSE | curses.A_BOLD) if (focus=='buttons' and sel==1) else curses.color_pair(18)
+        ok_txt = " [ OK ] "
+        ca_txt = " [ CANCEL ] "
+        total = len(ok_txt) + 2 + len(ca_txt)
+        sx = bx + max(3, (bw-total)//2)
+        try:
+            stdscr.addstr(by+5, sx, ok_txt, ok_attr)
+            stdscr.addstr(by+5, sx+len(ok_txt)+2, ca_txt, ca_attr)
+        except: pass
+        if focus == 'input':
+            curses.curs_set(1)
+            try: stdscr.move(by+3, bx+3 + min(len(buf), bw-9))
+            except: pass
+        else:
+            curses.curs_set(0)
+        stdscr.refresh()
+        try:
+            k = stdscr.get_wch()
+        except Exception:
+            continue
+        if k == -1:
+            continue
+        ks = k if isinstance(k,str) else curses.keyname(k).decode('utf-8','ignore')
+        if ks == '\x1b': return None
+        if focus == 'input':
+            if ks in ('\n','\r'):
+                name = ''.join(buf).strip()
+                if not name: return None
+                if not name.endswith('.ro'): name += '.ro'
+                return name
+            if ks == '\t':
+                focus = 'buttons'; sel = 0; continue
+            if ks in ('KEY_BACKSPACE','\x7f','\b'):
+                if pos>0: buf.pop(pos-1); pos-=1
+                continue
+            if ks == 'KEY_LEFT':
+                pos = max(0,pos-1); continue
+            if ks == 'KEY_RIGHT':
+                pos = min(len(buf),pos+1); continue
+            if isinstance(k,str) and k.isprintable() and len(k)==1:
+                buf.insert(pos,k); pos+=1
+        else:
+            if ks in ('\t','KEY_LEFT','KEY_RIGHT','h','l'): sel = 1-sel
+            elif ks in ('\n','\r'):
+                if sel == 0:
+                    name = ''.join(buf).strip()
+                    if not name: return None
+                    if not name.endswith('.ro'): name += '.ro'
+                    return name
+                return None
+            elif ks == '\x1b': return None
+
+def startup_menu(stdscr):
+    init_colors()
+    curses.curs_set(0)
+    stdscr.keypad(True)
+    sel = 0
+    items = [
+        ("  ⟡  NEW ROLANG FILE  ", "new"),
+        ("  ⟡  OPEN FILE         ", "open"),
+        ("  ⟡  QUIT              ", "quit"),
+    ]
+    while True:
+        stdscr.erase()
+        h, w = stdscr.getmaxyx()
+        try: stdscr.bkgd(' ', curses.color_pair(1))
+        except: pass
+        # draw image if available
+        img_w = 44
+        img_h = len(LOGO_IMG) if LOGO_IMG else 0
+        use_img = LOGO_IMG and w >= (img_w + 50) and h >= (img_h + 10)
+        if use_img:
+            left = max(2, (w - (img_w + 46)) // 2)
+            top = max(1, (h - max(img_h, 16)) // 2)
+            draw_logo_img(stdscr, top, left, h, w)
+            panel_x = left + img_w + 4
+            # neon frame around image
+            try:
+                for yy in range(top-1, min(h-2, top+img_h+1)):
+                    stdscr.addstr(yy, left-1, '│', curses.color_pair(16))
+                    stdscr.addstr(yy, left+img_w, '│', curses.color_pair(16))
+                stdscr.addstr(top-1, left-1, '┌' + '─'*img_w + '┐', curses.color_pair(16) | curses.A_BOLD)
+                stdscr.addstr(min(h-2, top+img_h), left-1, '└' + '─'*img_w + '┘', curses.color_pair(16) | curses.A_BOLD)
+            except: pass
+        else:
+            top = max(1, h//2 - 10)
+            panel_x = max(0, (w-56)//2)
+            # fallback: centered logo text
+            colors = [15,16,25,16,15,18,17]
+            for i, line in enumerate(LOGO):
+                draw_centered(stdscr, top+i, line, curses.color_pair(colors[i%len(colors)]) | curses.A_BOLD, w)
+            top = top + len(LOGO) + 1
+
+        # right panel / main panel
+        px = panel_x if use_img else max(0, (w-44)//2)
+        py = top if use_img else top
+        title_lines = [
+            ("RACOON TEXT", curses.color_pair(15) | curses.A_BOLD),
+            ("◢◤ CYBER EDITION ◥◣", curses.color_pair(16) | curses.A_BOLD),
+            ("RoLang-native editor", curses.color_pair(18)),
+        ]
+        for i,(txt,attr) in enumerate(title_lines):
+            try: stdscr.addstr(py+i, px, txt[:max(0,w-px-1)], attr)
+            except: pass
+        y0 = py + len(title_lines) + 1
+        try:
+            stdscr.addstr(y0, px, "tokyo-night neon • vim modal • rolang syntax"[:max(0,w-px-1)], curses.color_pair(18))
+        except: pass
+        bw = 36
+        bx = px
+        by = y0 + 2
+        topb = "╔" + "═"*(bw-2) + "╗"
+        botb = "╚" + "═"*(bw-2) + "╝"
+        try:
+            stdscr.addstr(by, bx, topb[:max(0,w-bx-1)], curses.color_pair(16) | curses.A_BOLD)
+            for r in range(len(items)+2):
+                stdscr.addstr(by+1+r, bx, ("║" + " "*(bw-2) + "║")[:max(0,w-bx-1)], curses.color_pair(21))
+            stdscr.addstr(by+1+len(items)+2, bx, botb[:max(0,w-bx-1)], curses.color_pair(16) | curses.A_BOLD)
+        except: pass
+        try: stdscr.addstr(by+1, bx+2, "  SELECT OPERATION  "[:bw-4], curses.color_pair(15) | curses.A_BOLD)
+        except: pass
+        for i, (label, _) in enumerate(items):
+            y = by+2+i
+            attr = (curses.color_pair(16) | curses.A_BOLD | curses.A_REVERSE) if i==sel else curses.color_pair(1)
+            marker = "▸" if i==sel else " "
+            text = f" {marker}{label} "
+            try: stdscr.addstr(y, bx+2, text[:bw-4].ljust(bw-4), attr)
+            except: pass
+        hint_y = by+len(items)+4
+        try: stdscr.addstr(hint_y, px, "[Enter] launch  [j/k] move  [n/o/q]"[:max(0,w-px-1)], curses.color_pair(18))
+        except: pass
+        try: stdscr.addstr(min(h-2,hint_y+2), px, "Ctrl+F new file  Ctrl+T terminal  :w save"[:max(0,w-px-1)], curses.color_pair(9))
+        except: pass
+        draw_centered(stdscr, h-1, "◢ RACOON TEXT // CYBER EDITION ◣  •  made for RoLang", curses.color_pair(17) | curses.A_BOLD, w)
+        stdscr.refresh()
+        try:
+            k = stdscr.get_wch()
+        except Exception:
+            continue
+        if k == -1:
+            continue
+        ks = k if isinstance(k,str) else curses.keyname(k).decode('utf-8','ignore')
+        if ks in ('KEY_UP','k'): sel = (sel-1) % len(items)
+        elif ks in ('KEY_DOWN','j'): sel = (sel+1) % len(items)
+        elif ks in ('n','N'): return ('new', None)
+        elif ks in ('o','O'): return ('open', None)
+        elif ks in ('q','Q','\x1b'): return ('quit', None)
+        elif ks in ('\n','\r','KEY_ENTER'):
+            return (items[sel][1], None)
+
+def run_menu_then_editor(stdscr, path=None):
+    init_colors()
+    if path:
+        ed = Editor(path); ed.run(stdscr); return
+    while True:
+        action, _ = startup_menu(stdscr)
+        if action == 'quit': return
+        h, w = stdscr.getmaxyx()
+        if action == 'new':
+            name = prompt_input(stdscr, h-1, 0, " New file name: ", w, "untitled.ro")
+            if name is None: continue
+            if not name: name = 'untitled.ro'
+            if not name.endswith('.ro'): name += '.ro'
+            ed = Editor(name); ed.status = f'New RoLang file: {name} — press i to start typing'
+            ed.run(stdscr); return
+        if action == 'open':
+            name = prompt_input(stdscr, h-1, 0, " Open file: ", w, "")
+            if name is None or not name: continue
+            name = os.path.expanduser(name)
+            ed = Editor(name); ed.run(stdscr); return
+
+def main():
+    path = sys.argv[1] if len(sys.argv) > 1 else None
+    try:
+        if path:
+            path = os.path.expanduser(path)
+            ed = Editor(path)
+            curses.wrapper(ed.run)
+        else:
+            curses.wrapper(lambda stdscr: run_menu_then_editor(stdscr, None))
+    except Exception as e:
+        import traceback
+        err = traceback.format_exc()
+        log = os.path.expanduser('~/.cache/racoon-text-error.log')
+        os.makedirs(os.path.dirname(log), exist_ok=True)
+        with open(log,'a') as f:
+            f.write('\n---\n' + err)
+        print('Racoon Text crashed. Error log: ' + log)
+        print(err)
+        sys.exit(1)
+
+if __name__ == '__main__':
+    main()
